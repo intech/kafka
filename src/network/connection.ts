@@ -4,6 +4,7 @@ import { AsyncResource } from 'node:async_hooks'
 import { createConnection, isIP, Socket, type NetConnectOpts } from 'node:net'
 import { Duplex } from 'node:stream'
 import { connect as createTLSConnection, type ConnectionOptions as TLSConnectionOptions, TLSSocket } from 'node:tls'
+import { promisify } from 'node:util'
 import {
   type CallbackWithPromise,
   createPromisifiedCallback,
@@ -119,6 +120,8 @@ export type SocketFactory = (options: SocketFactoryOptions) => Socket | Duplex |
 export interface ConnectionOptions {
   socketFactory?: SocketFactory
   connectTimeout?: number
+  /** Separate deadline in milliseconds for each SASL exchange, including reauthentication. */
+  authenticationTimeout?: number
   requestTimeout?: number
   /**
    * Opt-in failsafe for broker response bytes, excluding the 4-byte length prefix. Unset means unlimited.
@@ -322,6 +325,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
   #socketMustBeDrained: boolean
   #detectMissingTLS: boolean
   #reauthenticationTimeout!: NodeJS.Timeout
+  #authentication: { context: DiagnosticContext; timer: NodeJS.Timeout } | undefined
   #reauthenticationDue = false
   // Negotiated once per connection: reauthentication runs the same path again.
   #saslAuthenticateApi: SASLAuthenticationAPI | undefined
@@ -420,7 +424,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
 
       this.ready(callback)
 
-      if (this.#status === ConnectionStatuses.CONNECTING) {
+      if (this.#status === ConnectionStatuses.CONNECTING || this.#authentication) {
         return callback[kCallbackPromise]
       }
 
@@ -444,22 +448,11 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
           canRetry: true,
           broker: { host, port }
         })
-        diagnosticContext.error = error
-
         // The attempt is over: an error the socket emits from now on, such as the one of an aborted signal, must be
         // neither reported again nor left unhandled
         this.#socket?.removeListener('error', connectingSocketErrorHandler)
         this.#socket?.once('error', noopCallback)
-        this.#socket?.destroy()
-
-        this.#status = ConnectionStatuses.ERROR
-        this.#factoryAttempt?.giveUp()
-
-        connectionsConnectsChannel.error.publish(diagnosticContext)
-        connectionsConnectsChannel.asyncStart.publish(diagnosticContext)
-        this.emit('timeout', error)
-        this.emit('error', error)
-        connectionsConnectsChannel.asyncEnd.publish(diagnosticContext)
+        this.#onConnectionTimeout(diagnosticContext, error)
       }
 
       const connectingSocketErrorHandler = (error: Error) => {
@@ -589,6 +582,9 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     }
 
     const timeout = setTimeout(() => {
+      // All waiters share the SASL deadline, including callers that started waiting before TCP/TLS completed.
+      if (this.#authentication) return
+
       // A socketFactory attempt fails for every waiter, this one included, through the 'error' event
       if (this.#factoryAttempt) {
         this.#factoryAttempt.expire()
@@ -629,6 +625,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
       callback = createPromisifiedCallback()
     }
 
+    this.#endAuthentication()
     clearTimeout(this.#reauthenticationTimeout)
 
     if (
@@ -841,7 +838,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
   }
 
   reauthenticate (): void {
-    if (!this.#options.sasl) {
+    if (!this.#options.sasl || this.#authentication) {
       return
     }
 
@@ -898,8 +895,25 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
       return
     }
 
-    this.#negotiateSaslAuthenticate(saslAuthenticate => {
+    const timeout = this.#options.authenticationTimeout
+    if (timeout !== undefined) {
+      const timer = setTimeout(() => {
+        const error = new TimeoutError(`SASL authentication to ${host}:${port} timed out after ${timeout}ms.`, {
+          canRetry: true,
+          broker: { host, port }
+        })
+        this.#endAuthentication()
+        this.#onConnectionTimeout(diagnosticContext, error)
+      }, timeout)
+      this.#authentication = { context: diagnosticContext, timer }
+    }
+
+    this.#negotiateSaslAuthenticate(api => {
+      if (this.#expiredAuthentication(diagnosticContext)) return
+
       saslHandshakeV1.api(this, mechanism, (error, response) => {
+        if (this.#expiredAuthentication(diagnosticContext)) return
+
         if (error) {
           this.#onConnectionError(
             host,
@@ -912,6 +926,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
 
         this.emit('sasl:handshake', response!.mechanisms)
         const callback = this.#onSaslAuthenticate.bind(this, host, port, diagnosticContext)
+        const saslAuthenticate = timeout === undefined ? api : this.#scopeAuthentication(api, diagnosticContext)
 
         if (authenticate) {
           authenticate(mechanism, this, saslAuthenticate, username, password, token, callback)
@@ -1088,7 +1103,21 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     connectionsConnectsChannel.asyncEnd.publish(diagnosticContext)
   }
 
+  #onConnectionTimeout (diagnosticContext: DiagnosticContext, error: TimeoutError): void {
+    diagnosticContext.error = error
+    this.#socket?.destroy()
+    this.#status = ConnectionStatuses.ERROR
+    this.#factoryAttempt?.giveUp()
+
+    connectionsConnectsChannel.error.publish(diagnosticContext)
+    connectionsConnectsChannel.asyncStart.publish(diagnosticContext)
+    this.emit('timeout', error)
+    this.emit('error', error)
+    connectionsConnectsChannel.asyncEnd.publish(diagnosticContext)
+  }
+
   #onConnectionError (host: string, port: number, diagnosticContext: DiagnosticContext, cause: Error): void {
+    this.#endAuthentication()
     this.#endFactoryAttempt()
     const error = new NetworkError(`Connection to ${host}:${port} failed.`, {
       cause,
@@ -1222,6 +1251,34 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     return undefined
   }
 
+  #endAuthentication (): void {
+    clearTimeout(this.#authentication?.timer)
+    this.#authentication = undefined
+  }
+
+  // Providers and validators can finish after a timeout, even after the connection has been reused.
+  #expiredAuthentication (context: DiagnosticContext): boolean {
+    return this.#options.authenticationTimeout !== undefined && this.#authentication?.context !== context
+  }
+
+  // A deferred credential can arrive after this Connection has acquired another socket.
+  // Guard every round of the exchange before it can write to that socket.
+  #scopeAuthentication (api: SASLAuthenticationAPI, context: DiagnosticContext): SASLAuthenticationAPI {
+    const authenticate = (connection: Connection, bytes: Buffer, callback?: Callback<SaslAuthenticateResponse>) => {
+      if (this.#expiredAuthentication(context)) {
+        callback?.(new NetworkError('SASL authentication attempt ended.'))
+        return
+      }
+      api(connection, bytes, callback)
+    }
+
+    return Object.assign(authenticate, {
+      key: api.key,
+      version: api.version,
+      async: promisify(authenticate) as SASLAuthenticationAPI['async']
+    })
+  }
+
   #onSaslAuthenticate (
     host: string,
     port: number,
@@ -1229,6 +1286,8 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     error: Error | null,
     response?: SaslAuthenticateResponse
   ): void {
+    if (this.#expiredAuthentication(diagnosticContext)) return
+
     if (error) {
       const protocolError = (error as MultipleErrors).errors?.[0] as ProtocolError
 
@@ -1265,6 +1324,9 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     error: Error | null,
     authBytes?: Buffer
   ): void {
+    if (this.#expiredAuthentication(diagnosticContext)) return
+    this.#endAuthentication()
+
     if (error) {
       this.#onConnectionError(
         host,
@@ -1512,6 +1574,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
   }
 
   #onClose (): void {
+    this.#endAuthentication()
     const brokerProperties = this.#brokerProperties
     this.#status = ConnectionStatuses.CLOSED
     // A socket closed by the broker never goes through close(), so the reauthentication timer must be cleared here
@@ -1552,6 +1615,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
   }
 
   #onError (error: Error): void {
+    this.#endAuthentication()
     clearTimeout(this.#reauthenticationTimeout)
     this.emit('error', new NetworkError('Connection error', { cause: error, ...this.#brokerProperties }))
   }

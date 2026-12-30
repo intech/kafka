@@ -51,7 +51,8 @@ Creates a new base client.
 | `autocreateTopics`      | `boolean`              | `false`   | Whether to autocreate missing topics during metadata retrieval.                                                                                                    |
 | `strict`                | `boolean`              | `false`   | Whether to validate all user-provided options on each request.<br/><br/>This will impact performance so we recommend disabling it in production.                   |
 | `metrics`               | object                 |           | A Prometheus configuration. See the [Metrics section](./metrics.md) for more information.                                                                          |
-| `connectTimeout`        | `number`               | `5000`    | Client connection timeout.                                                                                                                                         |
+| `connectTimeout`        | `number`               | `5000`    | Client connection timeout, including initial SASL authentication unless `authenticationTimeout` is set. |
+| `authenticationTimeout` | `number`               | unset     | Separate timeout in milliseconds for each SASL authentication and reauthentication attempt. Accepts integers from 1 to 2147483647. |
 | `requestTimeout`        | `number`               | `30000`   | Local timeout in milliseconds while waiting for a response to an in-flight request. Fetch and JoinGroup requests get it on top of the time the broker may hold them: `maxWaitTime` and `rebalanceTimeout`.                                                                                |
 | `maxInflights`          | `number`               | `5`       | Amount of request to send in parallel to Kafka without awaiting for responses, when allowed from the protocol.                                                     |
 | `maxResponseBytes`      | `number`               |           | Failsafe limit for broker response size in bytes, excluding the 4-byte length prefix. Must be at least `1`. Unset means unlimited. Exceeding it makes affected operations inoperable until human review. See [Response size failsafe](#response-size-failsafe). |
@@ -186,6 +187,20 @@ When using a function, it receives the following parameters:
 | `error`       | `Error`  | The error that caused the retry                     |
 
 The function must return a number representing the delay in milliseconds before the next retry attempt.
+
+## SASL authentication timeout
+
+Set `authenticationTimeout` when SASL needs a different time budget from TCP and TLS.
+For example, with `connectTimeout: 2000` and `authenticationTimeout: 10000`, the socket
+has two seconds to connect and complete TLS. SASL then has ten seconds in total for
+API version negotiation, the handshake, credential providers, authentication requests
+and response validation. Each reauthentication gets a fresh ten seconds. Requests
+waiting for the same attempt share its deadline. On expiry the client destroys the
+socket and reports a retryable `TimeoutError` with the broker address.
+
+The option has no effect without SASL. Omit it to keep the existing connection
+and readiness timeouts. The per-request `requestTimeout` still applies to requests
+in flight and can expire earlier.
 
 ## `timeout` vs `requestTimeout`
 
