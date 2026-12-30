@@ -85,7 +85,8 @@ export const baseOptionsSchema = {
     autocreateTopics: { type: 'boolean' },
     strict: { type: 'boolean' },
     metrics: { type: 'object', additionalProperties: true },
-    maxResponseBytes: { type: 'number', minimum: 1 }
+    maxResponseBytes: { type: 'number', minimum: 1 },
+    enforceRequestTimeout: { type: 'boolean' }
   },
   required: ['clientId', 'bootstrapBrokers'],
   additionalProperties: true

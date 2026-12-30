@@ -53,6 +53,7 @@ Creates a new base client.
 | `metrics`               | object                 |           | A Prometheus configuration. See the [Metrics section](./metrics.md) for more information.                                                                          |
 | `connectTimeout`        | `number`               | `5000`    | Client connection timeout.                                                                                                                                         |
 | `requestTimeout`        | `number`               | `30000`   | Local timeout in milliseconds while waiting for a response to an in-flight request. Fetch and JoinGroup requests get it on top of the time the broker may hold them: `maxWaitTime` and `rebalanceTimeout`.                                                                                |
+| `enforceRequestTimeout` | `boolean`              | `true`    | Set to `false` to disable the local response timer for ordinary requests. SASL authentication and reauthentication still use `requestTimeout`. |
 | `maxInflights`          | `number`               | `5`       | Amount of request to send in parallel to Kafka without awaiting for responses, when allowed from the protocol.                                                     |
 | `maxResponseBytes`      | `number`               |           | Failsafe limit for broker response size in bytes, excluding the 4-byte length prefix. Must be at least `1`. Unset means unlimited. Exceeding it makes affected operations inoperable until human review. See [Response size failsafe](#response-size-failsafe). |
 | `keepAlive`             | `KeepAliveOptions`     |           | Enables TCP keep-alive on broker connections. See section below.                                                                                                   |
@@ -197,6 +198,18 @@ Both options are valid and control different things:
 In practice, `requestTimeout` is the guard for `TimeoutError: Request timed out` coming from the connection layer.
 
 Some requests are held by the broker before it answers: a Fetch for up to `maxWaitTime` when there is no data, and a JoinGroup for up to the rebalance timeout while the group rebalances. For those, the client waits `requestTimeout` on top of that time, so a `requestTimeout` lower than `maxWaitTime` does not time out a fetch on an idle topic.
+
+Set `enforceRequestTimeout: false` if your application manages its own deadlines and can close a stalled connection.
+This disables the local response timer, including the extra wait for Fetch and JoinGroup. A broker that keeps the
+connection open without replying can then occupy a `maxInflights` slot indefinitely. If all slots are occupied,
+later requests on that connection stay queued.
+
+With enforcement disabled, a SASL request that finds every slot occupied can wait up to `requestTimeout` for
+a slot. Once admitted, it gets a fresh `requestTimeout` for the response. The two waits are consecutive, so their
+sum can exceed `requestTimeout`. If either wait expires, the client closes the connection and fails pending requests.
+
+The option leaves broker-side `timeout` values, `connectTimeout` and explicit operation deadlines such as
+`leaveGroupTimeout` unchanged. Network errors still fail pending requests.
 
 ## Response size failsafe
 
