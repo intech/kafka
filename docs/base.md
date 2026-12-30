@@ -202,6 +202,12 @@ The option has no effect without SASL. Omit it to keep the existing connection
 and readiness timeouts. The per-request `requestTimeout` still applies to requests
 in flight and can expire earlier.
 
+The client negotiates the `SaslAuthenticate` API version once per socket.
+Reauthentication on the same socket reuses that version. A new socket
+starts a fresh `ApiVersions` exchange, even when the previous probe timed out.
+Late results from providers and validators cannot authenticate a replacement
+socket or change its deadline.
+
 ## `timeout` vs `requestTimeout`
 
 Both options are valid and control different things:

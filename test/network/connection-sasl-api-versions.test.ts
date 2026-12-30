@@ -15,14 +15,14 @@ interface ReceivedRequest {
 
 const unsupportedVersion = 35
 
-function createResponse (apiKey: number, apiVersion: number, supportsV3: boolean): Writer {
+function createResponse (apiKey: number, apiVersion: number, supportsV3: boolean, range: [number, number]): Writer {
   const writer = Writer.create()
 
   if (apiKey === apiVersionsV3.api.key) {
     if (apiVersion === 3 && supportsV3) {
       return writer
         .appendInt16(0)
-        .appendArray([[saslAuthenticateV2.api.key, 0, 2]], (w, [key, min, max]) => {
+        .appendArray([[saslAuthenticateV2.api.key, ...range]], (w, [key, min, max]) => {
           w.appendInt16(key).appendInt16(min).appendInt16(max)
         })
         .appendInt32(0)
@@ -51,10 +51,11 @@ function createResponse (apiKey: number, apiVersion: number, supportsV3: boolean
     return writer.appendInt8(0).appendInt16(0).appendString(null).appendBytes(Buffer.alloc(0)).appendInt64(0n).appendTaggedFields()
   }
 
-  return writer.appendInt16(0).appendString(null, false).appendBytes(Buffer.alloc(0), false)
+  writer.appendInt16(0).appendString(null, false).appendBytes(Buffer.alloc(0), false)
+  return apiVersion === 1 ? writer.appendInt64(0n) : writer
 }
 
-async function startBroker (t: TestContext, supportsV3: boolean) {
+async function startBroker (t: TestContext, supportsV3: boolean, range: [number, number] = [0, 2]) {
   const requests: ReceivedRequest[] = []
   const sockets: Socket[] = []
 
@@ -83,7 +84,7 @@ async function startBroker (t: TestContext, supportsV3: boolean) {
         }
         requests.push(request)
 
-        const payload = createResponse(apiKey, apiVersion, supportsV3)
+        const payload = createResponse(apiKey, apiVersion, supportsV3, range)
         socket.write(Writer.create().appendInt32(correlationId).appendFrom(payload).prependLength().buffer)
       }
     })
@@ -169,7 +170,7 @@ test('SASL should still use the connection deadline without an authentication ti
   await rejects(connecting, { message: `Connection to 127.0.0.1:${port} timed out.` })
 })
 
-test('SASL should time out a stalled ApiVersions probe without retrying the handshake on a closed socket', async t => {
+async function reconnectAfterTimeout (t: TestContext, requestTimeout: number) {
   const server = createServer()
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -177,6 +178,7 @@ test('SASL should time out a stalled ApiVersions probe without retrying the hand
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const connection = new Connection('test-client', {
     authenticationTimeout: 100,
+    requestTimeout,
     sasl: { mechanism: SASLMechanisms.PLAIN, username: 'admin', password: 'admin' }
   })
   t.after(async () => {
@@ -185,16 +187,180 @@ test('SASL should time out a stalled ApiVersions probe without retrying the hand
   })
 
   const errors: Error[] = []
+  let connections = 0
+  connection.on('connect', () => connections++)
   connection.on('error', error => errors.push(error))
   const connecting = connection.connect('127.0.0.1', port) as Promise<void>
   const [socket] = await once(server, 'connection')
   await once(socket, 'data')
   const closed = new Promise<void>(resolve => connection.once('close', resolve))
   t.mock.timers.tick(100)
-  await rejects(connecting, TimeoutError)
+  await rejects(connecting, error => {
+    ok(error instanceof TimeoutError)
+    if (requestTimeout < 100) {
+      strictEqual(error.message, 'Request timed out')
+      strictEqual(error.correlationId, 1)
+    } else {
+      strictEqual(error.message, `SASL authentication to 127.0.0.1:${port} timed out after 100ms.`)
+    }
+    return true
+  })
   await closed
   strictEqual(errors.length, 1)
   strictEqual(connection.status, ConnectionStatuses.CLOSED)
+
+  const replacement = await startBroker(t, true, [1, 1])
+  await connection.connect('127.0.0.1', replacement.port)
+  strictEqual(connections, 1)
+  deepStrictEqual(replacement.requests, [
+    { apiKey: apiVersionsV3.api.key, apiVersion: 3, software: [clientSoftwareName, clientSoftwareVersion] },
+    { apiKey: saslHandshakeV1.api.key, apiVersion: 1 },
+    { apiKey: saslAuthenticateV2.api.key, apiVersion: 1 }
+  ])
+}
+
+test('SASL should renegotiate ApiVersions on reconnect after a stalled probe times out', t =>
+  reconnectAfterTimeout(t, 500)
+)
+
+test('An earlier ApiVersions request timeout should cancel the SASL deadline', t => reconnectAfterTimeout(t, 50))
+
+async function retryFromEvent (t: TestContext, event: 'timeout' | 'error' | 'close', requestTimeout: number) {
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const replacement = await startBroker(t, true, [1, 1])
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connection = new Connection('test-client', {
+    authenticationTimeout: 100,
+    requestTimeout,
+    maxInflights: 2,
+    sasl: { mechanism: SASLMechanisms.PLAIN, username: 'admin', password: 'admin' }
+  })
+  t.after(async () => {
+    await connection.close()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  const retry = Promise.withResolvers<void>()
+  const events: string[] = []
+  const errors: Error[] = []
+  connection.on('timeout', error => {
+    events.push('timeout')
+    errors.push(error)
+  })
+  connection.on('error', error => {
+    events.push('error')
+    errors.push(error)
+  })
+  connection.once(event, () => {
+    retry.resolve(connection.connect('127.0.0.1', replacement.port) as Promise<void>)
+  })
+  const first = connection.connect('127.0.0.1', (server.address() as AddressInfo).port) as Promise<void>
+  const [socket] = await once(server, 'connection')
+  await once(socket, 'data')
+  const failedSocket = connection.socket
+  // The stalled SASL probe occupies the first slot. Leave one more request in flight and one queued.
+  const pending = Array.from({ length: 2 }, () => apiVersionsV3.api.async(connection, 'test', '1'))
+  const settled = Promise.allSettled([first, ...pending, retry.promise])
+  t.mock.timers.tick(100)
+  const results = await settled
+  deepStrictEqual(events, ['timeout', 'error'])
+  ok(results[0].status === 'rejected' && results[0].reason instanceof TimeoutError)
+  strictEqual(errors[0], results[0].reason)
+  strictEqual(errors[1], results[0].reason)
+  deepStrictEqual(
+    results.map(result => result.status),
+    ['rejected', 'rejected', 'rejected', 'fulfilled']
+  )
+  strictEqual(connection.isConnected(), true)
+  strictEqual(replacement.requests.at(-1)?.apiVersion, 1)
+  failedSocket.emit('error', new Error('late socket failure'))
+  t.mock.timers.tick(30000)
+  deepStrictEqual(events, ['timeout', 'error'])
+  strictEqual(connection.listenerCount('error'), 1)
+  strictEqual(connection.isConnected(), true)
+}
+
+for (const event of ['timeout', 'error', 'close'] as const) {
+  for (const [phase, deadline] of [['authentication', 500], ['request', 50]] as const) {
+    test(`An immediate retry from ${event} should survive the old ${phase} timeout`, { timeout: 10000 }, t =>
+      retryFromEvent(t, event, deadline)
+    )
+  }
+}
+
+test('An immediate retry from a socket error should survive the old socket closing', async t => {
+  const { port } = await startBroker(t, true)
+  const connection = new Connection('test-client', {
+    sasl: { mechanism: SASLMechanisms.PLAIN, username: 'admin', password: 'admin' }
+  })
+  t.after(() => connection.close())
+  await connection.connect('127.0.0.1', port)
+  const previous = connection.socket
+  const retry = Promise.withResolvers<void>()
+  connection.once('error', () => retry.resolve(connection.connect('127.0.0.1', port) as Promise<void>))
+  previous.destroy(new Error('socket failure'))
+  await retry.promise
+  ok(connection.socket !== previous)
+  strictEqual(connection.isConnected(), true)
+})
+
+test('An immediate retry from an explicit close should receive no second close event', async t => {
+  const { port } = await startBroker(t, true)
+  const connection = new Connection('test-client', {
+    sasl: { mechanism: SASLMechanisms.PLAIN, username: 'admin', password: 'admin' }
+  })
+  t.after(() => connection.close())
+  await connection.connect('127.0.0.1', port)
+  const retry = Promise.withResolvers<void>()
+  let closed = 0
+  connection.on('close', () => closed++)
+  connection.once('close', () => retry.resolve(connection.connect('127.0.0.1', port) as Promise<void>))
+  await Promise.all([connection.close(), retry.promise])
+  strictEqual(closed, 1)
+  strictEqual(connection.isConnected(), true)
+})
+
+test('SASL should reuse the negotiated API only for reauthentication on the same socket', async t => {
+  const first = await startBroker(t, true, [1, 1])
+  const second = await startBroker(t, true, [2, 2])
+  const versions: number[] = []
+  let sendAgain: () => Promise<unknown>
+  const connection = new Connection('test-client', {
+    sasl: {
+      mechanism: SASLMechanisms.PLAIN,
+      authenticate (_mechanism, client, api, _username, _password, _token, callback) {
+        strictEqual(api.key, saslAuthenticateV2.api.key)
+        versions.push(api.version)
+        sendAgain ??= () => api.async(client, Buffer.from('expired token'))
+        api.async(client, Buffer.from('token')).then(result => callback(null, result), callback)
+      }
+    }
+  })
+  t.after(() => connection.close())
+  await connection.connect('127.0.0.1', first.port)
+  const ready = connection.ready()
+  connection.reauthenticate()
+  await ready
+  await connection.close()
+  await connection.connect('127.0.0.1', second.port)
+  await rejects(sendAgain!(), { message: 'SASL authentication attempt ended.' })
+  strictEqual(first.requests.filter(request => request.apiKey === apiVersionsV3.api.key).length, 1)
+  strictEqual(second.requests.filter(request => request.apiKey === apiVersionsV3.api.key).length, 1)
+  deepStrictEqual(versions, [1, 1, 2])
+})
+
+test('Closing from a SASL authentication listener should not make the socket ready', async t => {
+  const { port } = await startBroker(t, true)
+  const connection = new Connection('test-client', {
+    sasl: { mechanism: SASLMechanisms.PLAIN, username: 'admin', password: 'admin' }
+  })
+  t.after(() => connection.close())
+  connection.once('sasl:authentication', () => connection.close())
+  await rejects(connection.connect('127.0.0.1', port) as Promise<void>, {
+    message: 'Connection closed while waiting for ready.'
+  })
 })
 
 test('SASL should have its own budget after connecting and cancel its timer on success', async t => {
