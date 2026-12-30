@@ -204,8 +204,12 @@ This disables the local response timer, including the extra wait for Fetch and J
 connection open without replying can then occupy a `maxInflights` slot indefinitely. If all slots are occupied,
 later requests on that connection stay queued.
 
-The option leaves broker-side `timeout` values, `connectTimeout`, SASL authentication and reauthentication timers,
-and explicit operation deadlines such as `leaveGroupTimeout` unchanged. Network errors still fail pending requests.
+With enforcement disabled, a SASL request that finds every slot occupied can wait up to `requestTimeout` for
+a slot. Once admitted, it gets a fresh `requestTimeout` for the response. The two waits are consecutive, so their
+sum can exceed `requestTimeout`. If either wait expires, the client closes the connection and fails pending requests.
+
+The option leaves broker-side `timeout` values, `connectTimeout` and explicit operation deadlines such as
+`leaveGroupTimeout` unchanged. Network errors still fail pending requests.
 
 ## Response size failsafe
 

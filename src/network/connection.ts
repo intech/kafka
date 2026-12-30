@@ -731,9 +731,9 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
     }
 
     // Capture the authentication phase before queueing. Reauthentication may start while a request waits.
-    const enforceRequestTimeout = this.#options.enforceRequestTimeout ||
-      this.#status === ConnectionStatuses.AUTHENTICATING ||
+    const authenticating = this.#status === ConnectionStatuses.AUTHENTICATING ||
       this.#status === ConnectionStatuses.REAUTHENTICATING
+    const enforceRequestTimeout = this.#options.enforceRequestTimeout || authenticating
 
     // Queue slots can be released by other requests, and socket events run in the socket's context.
     const resource = new AsyncResource('KafkaConnectionSend')
@@ -795,7 +795,7 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
               apiVersion,
               parser: responseParser,
               payload: toSocketChunks(writer),
-              callback: null as unknown as Callback<any>, // Will be set later
+              callback,
               hasResponseHeaderTaggedFields,
               noResponse: payload.context.noResponse ?? false,
               diagnostic,
@@ -803,8 +803,29 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
               timedOut: false
             }
 
+            // An ordinary request with no deadline can hold the last slot indefinitely.
+            // Give SASL a separate wait budget, then start its usual response timer on admission.
+            let expiredInQueue = false
+            if (
+              authenticating && !this.#options.enforceRequestTimeout && !request.noResponse &&
+              this.#requestsQueue.running() >= this.#requestsQueue.concurrency
+            ) {
+              request.timeoutHandle = setTimeout(() => {
+                expiredInQueue = true
+                this.#onRequestTimeout(request)
+              }, Math.min(this.#options.requestTimeout!, 2 ** 31 - 1))
+            }
+
             this.#requestsQueue.push(
               bindToResource(resource, (fastQueueCallback: CallbackWithPromise<unknown>) => {
+                // Closing the socket releases the slot. The timeout already notified the caller.
+                if (expiredInQueue) {
+                  fastQueueCallback(null)
+                  return false
+                }
+                if (request.timeoutHandle) {
+                  clearTimeout(request.timeoutHandle)
+                }
                 request.callback = fastQueueCallback
                 if (!request.noResponse && enforceRequestTimeout) {
                   // Requests like Fetch and JoinGroup can be held by the broker before it answers.
@@ -822,7 +843,11 @@ export class Connection extends TypedEventEmitter<ConnectionEvents> {
 
                 return this.#sendRequest(request)
               }),
-              this.#onResponse.bind(this, request, callback)
+              (error, value) => {
+                if (!expiredInQueue) {
+                  this.#onResponse(request, callback, error, value)
+                }
+              }
             )
           } catch (error) {
             onPayloadError(error as Error)
