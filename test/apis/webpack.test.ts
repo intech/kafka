@@ -21,7 +21,6 @@ async function bundleKafka (directory: string, useWebpackCreateRequire: boolean)
       mode: 'none',
       target: 'node22',
       entry: './dist/index.js',
-      experiments: { outputModule: true },
       // Native addons are optional and do not belong in the JavaScript bundle.
       externalsType: 'node-commonjs',
       externals: ['@node-rs/crc32', 'kerberos', 'lz4-napi', 'snappy'],

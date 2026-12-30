@@ -210,6 +210,18 @@ test('constructor should throw on invalid options when strict mode is enabled', 
   client.close()
 })
 
+test('constructor validates the SASL authentication timeout', t => {
+  const options = { clientId: 'test-client', bootstrapBrokers: ['localhost:9092'], strict: true }
+  for (const authenticationTimeout of [0, -1, 0.5, 2 ** 31]) {
+    throws(() => new Base({ ...options, authenticationTimeout }), { code: 'PLT_KFK_USER' })
+  }
+  for (const authenticationTimeout of [1, 2 ** 31 - 1]) {
+    const client = new Base({ ...options, authenticationTimeout })
+    t.after(() => client.close())
+    strictEqual(client[kOptions].authenticationTimeout, authenticationTimeout)
+  }
+})
+
 test('constructor validates SASL reauthentication options', t => {
   const options = {
     clientId: 'test-client',
