@@ -33,7 +33,7 @@ Options:
 | Property          | Type     | Default | Description                                                                                                                                                        |
 | ----------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | groupId           | `string` |         | Share group ID.                                                                                                                                                    |
-| leaveGroupTimeout | `number` | Unset   | Maximum time in milliseconds for the group leave step during `close()`. Set to `0` to skip the leave request. When omitted, the existing `requestTimeout` applies. |
+| leaveGroupTimeout | `number` | Unset   | Maximum time in milliseconds for the group leave step during `close()`. Set to `0` to skip the leave request. When omitted, `requestTimeout` applies unless you set `enforceRequestTimeout: false`. |
 | checkCrcs         | `boolean` | `false` | Verifies the CRC of each fetched record batch. A batch which does not match fails the fetch with a `CorruptedRecordsBatchError`. |
 
 The share consumer also supports these options, which `consume` can override:
